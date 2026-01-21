@@ -1,0 +1,100 @@
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <esp_sleep.h>
+#include "driver/rtc_io.h"
+
+#define ESPNOW_CHANNEL 6
+#define TRIGGER_ID 3
+
+// XIAO ESP32-S3: button between these two pins
+static constexpr gpio_num_t WAKE_IN = GPIO_NUM_4; // D3
+static constexpr gpio_num_t GND_PIN = GPIO_NUM_5; // D4
+
+// XIAO ESP32-S3 user LED (ACTIVE LOW)
+#define LED_PIN 21
+#define LED_ON  LOW
+#define LED_OFF HIGH
+
+uint8_t RX_MAC[6] = { 0xDC, 0xB4, 0xD9, 0x0B, 0xDB, 0xC8 };
+
+struct __attribute__((packed)) Msg {
+  uint32_t magic;
+  uint8_t  id;
+};
+
+static inline bool pressed() {
+  // pressed shorts WAKE_IN to GND_PIN(LOW) => WAKE_IN reads LOW
+  return rtc_gpio_get_level(WAKE_IN) == 0;
+}
+
+static void lockEspNowChannel(uint8_t ch) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+}
+
+void setup() {
+  // LED ON while we do work
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LED_ON);
+
+  // --- RTC latch "ground" pin LOW across deep sleep ---
+  rtc_gpio_init(GND_PIN);
+  rtc_gpio_set_direction(GND_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
+  rtc_gpio_set_level(GND_PIN, 0);
+
+  // --- WAKE pin: MUST be pulled up so it doesn't float LOW ---
+  rtc_gpio_init(WAKE_IN);
+  rtc_gpio_set_direction(WAKE_IN, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en(WAKE_IN);
+  rtc_gpio_pulldown_dis(WAKE_IN);
+
+  // Arm EXT0 wake on LOW
+  esp_sleep_enable_ext0_wakeup(WAKE_IN, 0);
+
+  // If we woke and the button is still held, that's fine — we will send once,
+  // but we MUST wait for release before sleeping again (prevents rapid loop).
+
+  // --- ESP-NOW init ---
+  lockEspNowChannel(ESPNOW_CHANNEL);
+
+  if (esp_now_init() != ESP_OK) {
+    // error blink = fast
+    while (true) { digitalWrite(LED_PIN, LED_ON); delay(80); digitalWrite(LED_PIN, LED_OFF); delay(80); }
+  }
+
+  esp_now_peer_info_t peer{};
+  memcpy(peer.peer_addr, RX_MAC, 6);
+  peer.channel = ESPNOW_CHANNEL;
+  peer.encrypt = false;
+  peer.ifidx = WIFI_IF_STA;   // important on newer cores
+
+  if (esp_now_add_peer(&peer) != ESP_OK) {
+    // error blink = slow
+    while (true) { digitalWrite(LED_PIN, LED_ON); delay(300); digitalWrite(LED_PIN, LED_OFF); delay(300); }
+  }
+
+  // --- SEND ONCE ---
+  Msg m;
+  m.magic = 0xBEEFBEEF;
+  m.id = (uint8_t)TRIGGER_ID;
+
+  esp_now_send(RX_MAC, (uint8_t*)&m, sizeof(m));
+
+  // Give the radio time to actually transmit before deep sleep
+  delay(80);
+
+  digitalWrite(LED_PIN, LED_OFF);
+
+  // --- WAIT FOR RELEASE (prevents wake-loop) ---
+  while (pressed()) delay(10);
+  delay(30); // debounce settle
+
+  // --- SLEEP ---
+  esp_deep_sleep_start();
+}
+
+void loop() {}
